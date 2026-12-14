@@ -101,7 +101,24 @@ static int read_total_bw_values(long *bw_values, int max_cpus)
 }
 
 /*
- * Read a per-CPU dl_server param (runtime or period) from debugfs.
+ * Build the path of a per-CPU dl_server param (runtime or period). Prefer
+ * /sys/kernel/sched/cpuN/<server>_server_<param>_ns and fall back to the
+ * debugfs files on kernels that do not have it.
+ */
+static void server_param_path(char *path, size_t size, const char *server,
+			      const char *param, int cpu)
+{
+	snprintf(path, size, "/sys/kernel/sched/cpu%d/%s_server_%s_ns",
+		 cpu, server, param);
+	if (access(path, F_OK) == 0)
+		return;
+
+	snprintf(path, size, "/sys/kernel/debug/sched/%s_server/cpu%d/%s",
+		 server, cpu, param);
+}
+
+/*
+ * Read a per-CPU dl_server param (runtime or period).
  * Returns the value in nanoseconds, or -1 on failure.
  */
 static long read_server_param(const char *server, const char *param, int cpu)
@@ -110,9 +127,7 @@ static long read_server_param(const char *server, const char *param, int cpu)
 	long value = -1;
 	FILE *fp;
 
-	snprintf(path, sizeof(path),
-		 "/sys/kernel/debug/sched/%s_server/cpu%d/%s",
-		 server, cpu, param);
+	server_param_path(path, sizeof(path), server, param, cpu);
 	fp = fopen(path, "r");
 	if (!fp)
 		return -1;
@@ -124,7 +139,7 @@ static long read_server_param(const char *server, const char *param, int cpu)
 }
 
 /*
- * Write a per-CPU dl_server param to debugfs. Returns 0 on success.
+ * Write a per-CPU dl_server param. Returns 0 on success.
  */
 static int write_server_param(const char *server, const char *param,
 			      int cpu, long value)
@@ -133,9 +148,7 @@ static int write_server_param(const char *server, const char *param,
 	FILE *fp;
 	int ret = 0;
 
-	snprintf(path, sizeof(path),
-		 "/sys/kernel/debug/sched/%s_server/cpu%d/%s",
-		 server, cpu, param);
+	server_param_path(path, sizeof(path), server, param, cpu);
 	fp = fopen(path, "w");
 	if (!fp)
 		return -1;
@@ -364,7 +377,7 @@ static enum scx_test_status run(void *ctx)
 	 * preserved, so total_bw doubles again.
 	 */
 	if (read_fair_runtime_all(test_ctx->nr_cpus, original_runtime) < 0) {
-		fprintf(stderr, "Skipping attach/detach validation: debugfs not accessible\n");
+		fprintf(stderr, "Skipping attach/detach validation: no fair_server params\n");
 		return SCX_TEST_PASS;
 	}
 	doubled_runtime = original_runtime[0] * 2;
