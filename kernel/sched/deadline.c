@@ -4457,21 +4457,21 @@ static const struct attribute_group sched_global_attrs_group = {
 
 #define kobj_to_rq(__kobj) container_of(__kobj, struct rq, rq_kobj)
 
-static ssize_t rq_fair_server_runtime_ns_show(struct kobject *kobj, struct kobj_attribute *attr,
-					      char *buf)
+static ssize_t rq_server_show(struct sched_dl_entity *dl_se,
+			      enum dl_param param, char *buf)
 {
-	struct rq *rq = kobj_to_rq(kobj);
+	u64 *p = param == DL_RUNTIME ? &dl_se->dl_runtime : &dl_se->dl_period;
 	u64 val;
 
-	/* Avoid warnings for sysfs output 32bit archs */
-	val = data_race(rq->fair_server.dl_runtime);
+	/* Lockless read for sysfs output only, may tear on 32bit archs */
+	val = data_race(*p);
 	return sysfs_emit(buf, "%llu\n", val);
 }
 
-static ssize_t rq_fair_server_runtime_ns_store(struct kobject *kobj, struct kobj_attribute *attr,
-					       const char *buf, size_t count)
+static ssize_t rq_server_store(struct rq *rq, struct sched_dl_entity *dl_se,
+			       enum dl_param param, const char *sname,
+			       const char *buf, size_t count)
 {
-	struct rq *rq = kobj_to_rq(kobj);
 	u64 val;
 	int ret;
 
@@ -4479,41 +4479,33 @@ static ssize_t rq_fair_server_runtime_ns_store(struct kobject *kobj, struct kobj
 	if (ret)
 		return ret;
 
-	ret =  __sched_server_write_common(DL_RUNTIME, val, rq, &rq->fair_server, "Fair");
+	ret = __sched_server_write_common(param, val, rq, dl_se, sname);
 	if (ret)
 		return ret;
 	return count;
 }
-RQ_ATTR(fair_server_runtime_ns);
 
-static ssize_t rq_fair_server_period_ns_show(struct kobject *kobj, struct kobj_attribute *attr,
-					     char *buf)
-{
-	struct rq *rq = kobj_to_rq(kobj);
-	u64 val;
+#define RQ_SERVER_ATTR(_server, _sname, _file, _param)			\
+static ssize_t rq_##_server##_##_file##_show(struct kobject *kobj,	\
+					     struct kobj_attribute *attr, \
+					     char *buf)			\
+{									\
+	return rq_server_show(&kobj_to_rq(kobj)->_server, _param, buf);	\
+}									\
+									\
+static ssize_t rq_##_server##_##_file##_store(struct kobject *kobj,	\
+					      struct kobj_attribute *attr, \
+					      const char *buf, size_t count) \
+{									\
+	struct rq *rq = kobj_to_rq(kobj);				\
+									\
+	return rq_server_store(rq, &rq->_server, _param, _sname,	\
+			       buf, count);				\
+}									\
+RQ_ATTR(_server##_##_file)
 
-	/* Avoid warnings for sysfs output 32bit archs */
-	val = data_race(rq->fair_server.dl_period);
-	return sysfs_emit(buf, "%llu\n", val);
-}
-
-static ssize_t rq_fair_server_period_ns_store(struct kobject *kobj, struct kobj_attribute *attr,
-					      const char *buf, size_t count)
-{
-	struct rq *rq = kobj_to_rq(kobj);
-	u64 val;
-	int ret;
-
-	ret = kstrtoull(buf, 10, &val);
-	if (ret)
-		return ret;
-
-	ret =  __sched_server_write_common(DL_PERIOD, val, rq, &rq->fair_server, "Fair");
-	if (ret)
-		return ret;
-	return count;
-}
-RQ_ATTR(fair_server_period_ns);
+RQ_SERVER_ATTR(fair_server, "Fair", runtime_ns, DL_RUNTIME);
+RQ_SERVER_ATTR(fair_server, "Fair", period_ns, DL_PERIOD);
 
 static struct attribute *rq_attrs[] = {
 	&rq_fair_server_runtime_ns.attr,
