@@ -41,3 +41,17 @@ Description:	The per-CPU parameter for the fair server. Briefly:
 		See Documentation/scheduler/sched-deadline.rst
 Users:
 
+What:		/sys/kernel/sched/cpuX/ext_server_period_ns
+		/sys/kernel/sched/cpuX/ext_server_runtime_ns
+Date:		December 2026
+KernelVersion:	7.5
+Contact:	Linux kernel mailing list <linux-kernel@vger.kernel.org>
+Description:	The per-CPU parameters for the ext server, present with
+		CONFIG_SCHED_CLASS_EXT. The ext server serves SCHED_EXT tasks
+		like the fair server serves fair-class tasks, with the same
+		units, defaults and limits. Its bandwidth is reserved only
+		while a BPF scheduler is loaded; values written before that
+		take effect when it is. Setting ext_server_runtime_ns to 0
+		disables the ext server on the corresponding CPU.
+
+		See Documentation/scheduler/sched-deadline.rst

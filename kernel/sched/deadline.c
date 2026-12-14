@@ -4506,10 +4506,18 @@ RQ_ATTR(_server##_##_file)
 
 RQ_SERVER_ATTR(fair_server, "Fair", runtime_ns, DL_RUNTIME);
 RQ_SERVER_ATTR(fair_server, "Fair", period_ns, DL_PERIOD);
+#ifdef CONFIG_SCHED_CLASS_EXT
+RQ_SERVER_ATTR(ext_server, "Ext", runtime_ns, DL_RUNTIME);
+RQ_SERVER_ATTR(ext_server, "Ext", period_ns, DL_PERIOD);
+#endif
 
 static struct attribute *rq_attrs[] = {
 	&rq_fair_server_runtime_ns.attr,
 	&rq_fair_server_period_ns.attr,
+#ifdef CONFIG_SCHED_CLASS_EXT
+	&rq_ext_server_runtime_ns.attr,
+	&rq_ext_server_period_ns.attr,
+#endif
 	NULL
 };
 ATTRIBUTE_GROUPS(rq);

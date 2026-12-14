@@ -613,6 +613,13 @@ Fair server settings
  fair-class tasks on that CPU; it is not a 50 ms guarantee for each
  individual task.
 
+ With CONFIG_SCHED_CLASS_EXT, an ext server does the same for SCHED_EXT
+ tasks, with the same defaults. Its bandwidth is only reserved while a
+ BPF scheduler is loaded. If the BPF scheduler handles all tasks ("switch
+ all" mode), the fair server's reservation is released and only the ext
+ server is active. Its parameters are configured through
+ ext_server_runtime_ns and ext_server_period_ns in /sys/kernel/sched/cpuX.
+
 Task interface
 --------------
 

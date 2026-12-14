@@ -7700,8 +7700,8 @@ static void scx_root_disable(struct scx_sched *sch)
 	 * bandwidth and reclaim it for fair_server under the same dl_b lock.
 	 *
 	 * The swap can still fail with -EBUSY if someone bumped ext_server's
-	 * runtime via debugfs between enable and disable; in that narrow case
-	 * both servers end up detached and we just WARN.
+	 * runtime via sysfs or debugfs between enable and disable; in that
+	 * narrow case both servers end up detached and we just WARN.
 	 */
 	for_each_possible_cpu(cpu) {
 		struct rq *rq = cpu_rq(cpu);
