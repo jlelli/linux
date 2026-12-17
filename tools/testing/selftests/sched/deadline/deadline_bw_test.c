@@ -340,20 +340,30 @@ static int has_word(const char *list, const char *w)
 	return 0;
 }
 
-/* Make @cg a partition root of the CPUs in @cpus. Return 0, or -1. */
-static int make_partition_cpus(const char *cg, const char *cpus)
+/*
+ * Make @cg a partition of the CPUs in @cpus, of type @type: "root" or
+ * "isolated". Return 0, or -1.
+ */
+static int make_partition_type(const char *cg, const char *cpus, const char *type)
 {
-	char path[PATH_MAX + 32], buf[32];
+	char path[PATH_MAX + 32], buf[32], want[32];
 
 	if (mkdir(cg, 0755) && errno != EEXIST)
 		return -1;
 	if (write_file(cg, "cpuset.cpus", cpus) ||
-	    write_file(cg, "cpuset.cpus.partition", "root"))
+	    write_file(cg, "cpuset.cpus.partition", type))
 		return -1;
 	snprintf(path, sizeof(path), "%s/cpuset.cpus.partition", cg);
-	if (read_file(path, buf, sizeof(buf)) || strcmp(buf, "root\n"))
+	snprintf(want, sizeof(want), "%s\n", type);
+	if (read_file(path, buf, sizeof(buf)) || strcmp(buf, want))
 		return -1;
 	return 0;
+}
+
+/* Make @cg a partition root of the CPUs in @cpus. Return 0, or -1. */
+static int make_partition_cpus(const char *cg, const char *cpus)
+{
+	return make_partition_type(cg, cpus, "root");
 }
 
 /* Make @cg a partition root of CPU @cpu. Return 0, or -1. */
@@ -4701,6 +4711,249 @@ static int read_online(int **cpus, int iso);
 /* The shared state of the hotplug cases below, after that of the others */
 #define HP_STATE	(mv_state + 32)
 
+/*
+ * Enable the cpuset controller for the children of the root cgroup, as
+ * run_p_cases() does. Set *@added if it was not enabled. Return 0, or -1.
+ */
+static int cpuset_controller_on(int *added)
+{
+	char path[PATH_MAX + 32], buf[256];
+
+	*added = 0;
+	if (!root[0])
+		return -1;
+	snprintf(path, sizeof(path), "%s/cgroup.subtree_control", root);
+	if (read_file(path, buf, sizeof(buf)))
+		return -1;
+	if (strstr(buf, "cpuset"))
+		return 0;
+	if (write_file(root, "cgroup.subtree_control", "+cpuset"))
+		return -1;
+	*added = 1;
+	return 0;
+}
+
+static void cpuset_controller_off(int added)
+{
+	if (added && write_file(root, "cgroup.subtree_control", "-cpuset"))
+		ksft_print_msg("the cpuset controller stays enabled\n");
+}
+
+/*
+ * An offline CPU joins the default root domain, the root domain of the
+ * CPUs of isolated partitions. The mask of a deadline task must hold every
+ * CPU of its root domain that bandwidth is counted for: the active ones. A
+ * task of an isolated partition I cannot have hp_cpu in its mask. While
+ * hp_cpu is offline, a task of I must still be able to:
+ *  - set the mask of a deadline task: sched_setaffinity();
+ *  - become a deadline task: sched_setattr().
+ * The task becomes a deadline task first, with hp_cpu online, so that each
+ * call is tested on its own.
+ */
+static int hotplug_isolated(void)
+{
+	int iso = top_cpu(1) == hp_cpu ? top_cpu(2) : top_cpu(1);
+	atomic_int *st = HP_STATE;
+	int added, ret = KSFT_PASS, err;
+	char cg_i[PATH_MAX], cpu[16];
+	int *iso_cpus = NULL, niso;
+	pid_t pid;
+
+	niso = read_online(&iso_cpus, 1);
+	free(iso_cpus);
+	if (niso > 0) {
+		ksft_print_msg("isolcpus=domain: a task of I cannot hold every isolated CPU\n");
+		return KSFT_SKIP;
+	}
+	if (cpuset_controller_on(&added) ||
+	    snprintf(cg_i, sizeof(cg_i), "%s/deadline_bw_i", root) >= (int)sizeof(cg_i)) {
+		ksft_print_msg("no cpuset controller\n");
+		cpuset_controller_off(added);
+		return KSFT_SKIP;
+	}
+	snprintf(cpu, sizeof(cpu), "%d", iso);
+	if (make_partition_type(cg_i, cpu, "isolated")) {
+		ksft_print_msg("no isolated partition of CPU %d\n", iso);
+		remove_partition(cg_i);
+		cpuset_controller_off(added);
+		return KSFT_SKIP;
+	}
+	st[0] = 0;
+	pid = fork_child("a task of an isolated partition");
+	if (!pid) {
+		cpu_set_t set;
+
+		if (enter(cg_i, getpid())) {
+			st[0] = -1;
+			_exit(KSFT_SKIP);
+		}
+		st[1] = set_deadline(0, 10 * NSEC_PER_MSEC, PERIOD);
+		st[0] = 1;
+		if (st[1] || wait_for(10000, st[0] == 2))
+			_exit(KSFT_SKIP);
+		CPU_ZERO(&set);
+		CPU_SET(iso, &set);
+		st[2] = sched_setaffinity(0, sizeof(set), &set) ? -errno : 0;
+		st[3] = set_other(0);
+		if (!st[3])
+			st[3] = set_deadline(0, 10 * NSEC_PER_MSEC, PERIOD);
+		st[0] = 3;
+		while (1)
+			pause();
+	}
+	if (pid < 0 || wait_for(5000, st[0] != 0) || st[0] < 0) {
+		ksft_print_msg("the task never entered I\n");
+		ret = KSFT_SKIP;
+		goto out;
+	}
+	if (st[1]) {
+		ksft_print_msg("a task of I refused SCHED_DEADLINE with all CPUs online: %s\n",
+			       strerror(-st[1]));
+		ret = KSFT_SKIP;
+		goto out;
+	}
+	err = cpu_online(hp_cpu, 0);
+	if (err) {
+		ksft_print_msg("offline of CPU %d refused: %s\n", hp_cpu, strerror(-err));
+		ret = KSFT_FAIL;
+		goto out;
+	}
+	st[0] = 2;
+	if (wait_for(5000, st[0] == 3)) {
+		ksft_print_msg("the task of I never answered\n");
+		ret = KSFT_FAIL;
+	} else {
+		if (st[2]) {
+			ksft_print_msg("CPU %d offline: a deadline task of I, mask refused: %s\n",
+				       hp_cpu, strerror(-st[2]));
+			ret = KSFT_FAIL;
+		}
+		if (st[3]) {
+			ksft_print_msg("CPU %d offline: a task of I, SCHED_DEADLINE refused: %s\n",
+				       hp_cpu, strerror(-st[3]));
+			ret = KSFT_FAIL;
+		}
+	}
+	cpu_up(hp_cpu);
+out:
+	reap(pid);
+	remove_partition(cg_i);
+	cpuset_controller_off(added);
+	return ret;
+}
+
+static sem_t hp_sleeper_wake;
+
+/* Run on hp_cpu, then sleep there until the case wakes it up. */
+static void *hp_sleeper(void *arg)
+{
+	atomic_int *st = HP_STATE;
+	cpu_set_t set;
+
+	CPU_ZERO(&set);
+	CPU_SET(hp_cpu, &set);
+	if (sched_setaffinity(0, sizeof(set), &set)) {
+		st[0] = -1;
+		return NULL;
+	}
+	spin_ns(NSEC_PER_MSEC);
+	st[2] = gettid_();
+	st[0] = 1;
+	sem_wait_sig(&hp_sleeper_wake);
+	return NULL;
+}
+
+/*
+ * A sleeping task stays on the CPU it last ran on, even once that CPU is
+ * offline. The CPU is then in the default root domain, but the bandwidth
+ * of a deadline task asleep there is counted in the housekeeping root
+ * domain. Its mask must still hold every CPU of that root domain:
+ * sched_setaffinity() to a single CPU must fail with EBUSY.
+ *
+ * Without isolated CPUs, the default root domain then has no active CPU.
+ * A test against its active CPUs alone would accept any mask.
+ */
+static int hotplug_sleeper_pinned(void)
+{
+	atomic_int *st = HP_STATE;
+	int ret = KSFT_PASS, err;
+	pid_t pid, tid;
+
+	st[0] = 0;
+	pid = fork_child("a deadline sleeper on the CPU to take offline");
+	if (!pid) {
+		cpu_set_t all, one;
+		pthread_t t;
+
+		if (sched_getaffinity(0, sizeof(all), &all) ||
+		    sem_init(&hp_sleeper_wake, 0, 0) ||
+		    pthread_create(&t, NULL, hp_sleeper, NULL)) {
+			st[0] = -1;
+			_exit(KSFT_FAIL);
+		}
+		if (wait_for(5000, st[0] != 0) || st[0] < 0 ||
+		    wait_for(1000, proc_state_of(st[2]) == 'S')) {
+			st[0] = -1;
+			_exit(KSFT_FAIL);
+		}
+		/* Asleep: a wider mask leaves it on hp_cpu. */
+		if (sched_setaffinity(st[2], sizeof(all), &all))
+			st[3] = -errno;
+		else
+			st[3] = set_deadline(st[2], 10 * NSEC_PER_MSEC, PERIOD);
+		st[0] = 2;
+		if (st[3] || wait_for(10000, st[0] == 3))
+			_exit(KSFT_SKIP);
+		CPU_ZERO(&one);
+		CPU_SET(online[0], &one);
+		st[4] = sched_setaffinity(st[2], sizeof(one), &one) ? -errno : 0;
+		st[0] = 4;
+		sem_post(&hp_sleeper_wake);
+		join(t);
+		while (1)
+			pause();
+	}
+	if (pid < 0 || wait_for(10000, st[0] == 2 || st[0] < 0) || st[0] < 0) {
+		ksft_print_msg("the sleeper never slept on CPU %d\n", hp_cpu);
+		ret = KSFT_FAIL;
+		goto out;
+	}
+	tid = st[2];
+	if (st[3]) {
+		ksft_print_msg("the sleeper refused SCHED_DEADLINE: %s\n", strerror(-st[3]));
+		ret = KSFT_SKIP;
+		goto out;
+	}
+	err = cpu_online(hp_cpu, 0);
+	if (err) {
+		ksft_print_msg("offline of CPU %d refused: %s\n", hp_cpu, strerror(-err));
+		ret = KSFT_FAIL;
+		goto out;
+	}
+	if (task_cpu_of(tid) != hp_cpu) {
+		ksft_print_msg("the sleeper left CPU %d at its offline\n", hp_cpu);
+		ret = KSFT_SKIP;
+	} else {
+		st[0] = 3;
+		if (wait_for(5000, st[0] == 4)) {
+			ksft_print_msg("the sleeper's process never answered\n");
+			ret = KSFT_FAIL;
+		} else if (!st[4]) {
+			ksft_print_msg("a deadline sleeper on offline CPU %d pinned to CPU %d\n",
+				       hp_cpu, online[0]);
+			ret = KSFT_FAIL;
+		} else if (st[4] != -EBUSY) {
+			ksft_print_msg("the pinning refused with %s, not EBUSY\n",
+				       strerror(-st[4]));
+			ret = KSFT_FAIL;
+		}
+	}
+	cpu_up(hp_cpu);
+out:
+	reap(pid);
+	return ret;
+}
+
 static int dl_iso;	/* the isolated CPU of hotplug_dl_isolated() */
 static sem_t dl_wake;
 
@@ -5049,6 +5302,8 @@ static const struct hp_case {
 } hp_cases[] = {
 	{ "hotplug_refused", hotplug_refused },
 	{ "hotplug_server", hotplug_server },
+	{ "hotplug_isolated", hotplug_isolated },
+	{ "hotplug_sleeper_pinned", hotplug_sleeper_pinned },
 	{ "hotplug_dl_isolated", hotplug_dl_isolated },
 };
 
